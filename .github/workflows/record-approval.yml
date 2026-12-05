@@ -1,0 +1,98 @@
+# Install as .github/workflows/record-approval.yml in the Chairman's public approvals repository.
+name: Record one Chairman approval
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full product candidate commit ID
+        required: true
+        type: string
+      digest:
+        description: Exact digest printed by the reviewed product preparer
+        required: true
+        type: string
+
+permissions: {}
+concurrency:
+  group: chairman-approvals-main
+  cancel-in-progress: false
+
+jobs:
+  append:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.actor_id == vars.CHAIRMAN_ACTOR_ID &&
+      github.triggering_actor == github.actor
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: w4-append
+    steps:
+      - name: Obtain a short-lived append token
+        id: authority
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ vars.W4_APPEND_APP_ID }}
+          private-key: ${{ secrets.W4_APPEND_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Compare and append to main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.authority.outputs.token }}
+          CANDIDATE: ${{ inputs.candidate }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import subprocess
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          candidate = os.environ["CANDIDATE"]
+          digest = os.environ["DIGEST"]
+          if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", candidate):
+              raise SystemExit("Expected a full candidate commit ID")
+          if not re.fullmatch(r"[0-9a-f]{64}", digest):
+              raise SystemExit("Expected the exact 64-digit preparer digest")
+
+          def api(*args, payload=None):
+              request = None if payload is None else json.dumps(payload)
+              return json.loads(subprocess.check_output(
+                  ["gh", "api", *args], input=request, text=True, timeout=30))
+
+          tip = api(f"repos/{repo}/git/ref/heads/main")["object"]["sha"]
+          file = api(f"repos/{repo}/contents/approvals.json?ref={tip}")
+          ledger = json.loads(base64.b64decode(file["content"]))
+          if set(ledger) != {"product", "approvals"} or ledger["product"] != "myfreestuff":
+              raise SystemExit("Invalid authority ledger")
+          approvals = ledger["approvals"]
+          if not isinstance(approvals, list) or any(
+              set(item) != {"candidate", "digest"}
+              or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", item["candidate"])
+              or not re.fullmatch(r"[0-9a-f]{64}", item["digest"])
+              for item in approvals
+          ):
+              raise SystemExit("Invalid authority records")
+          if any(item["candidate"] == candidate for item in approvals):
+              raise SystemExit("This candidate already has an approval")
+          approvals.append({"candidate": candidate, "digest": digest})
+          contents = base64.b64encode((json.dumps(ledger, indent=2) + "\n").encode()).decode()
+          mutation = """
+          mutation ($input: CreateCommitOnBranchInput!) {
+            createCommitOnBranch(input: $input) { commit { oid } }
+          }
+          """
+          result = api("graphql", "--input", "-", payload={
+              "query": mutation,
+              "variables": {"input": {
+                  "branch": {"repositoryNameWithOwner": repo, "branchName": "main"},
+                  "expectedHeadOid": tip,
+                  "message": {"headline": "Record one exact product approval"},
+                  "fileChanges": {"additions": [{"path": "approvals.json", "contents": contents}]},
+              }},
+          })
+          updated = result["data"]["createCommitOnBranch"]["commit"]["oid"]
+          print(f"Recorded approval for {candidate} at authority tip {updated}")
+          PY

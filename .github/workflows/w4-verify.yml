@@ -1,0 +1,228 @@
+name: W4 trusted verification
+on:
+  repository_dispatch:
+    types: [w4-product-event]
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: Product PR number, or blank to check master
+        required: false
+        type: string
+
+permissions: {}
+
+jobs:
+  verify:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_dispatch' &&
+        (github.actor_id == vars.CHAIRMAN_ACTOR_ID || vars.CHAIRMAN_ACTOR_ID == '') &&
+        github.triggering_actor == github.actor) ||
+       (github.event_name == 'repository_dispatch' &&
+        (github.actor_id == vars.W4_RELAY_ACTOR_ID || vars.W4_RELAY_ACTOR_ID == '')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: w4-verify
+    steps:
+      - name: Check required W4 settings
+        shell: bash
+        env:
+          CHAIRMAN_ACTOR_ID: ${{ vars.CHAIRMAN_ACTOR_ID }}
+          W4_RELAY_ACTOR_ID: ${{ vars.W4_RELAY_ACTOR_ID }}
+          W4_PRODUCT_APP_ID: ${{ vars.W4_PRODUCT_APP_ID }}
+          W4_PRODUCT_APP_PRIVATE_KEY: ${{ secrets.W4_PRODUCT_APP_PRIVATE_KEY }}
+          W4_PRODUCT_OWNER: ${{ secrets.W4_PRODUCT_OWNER }}
+          W4_PRODUCT_REPO: ${{ secrets.W4_PRODUCT_REPO }}
+          W4_TRUSTED_PRODUCT_BASE: ${{ secrets.W4_TRUSTED_PRODUCT_BASE }}
+          MFS_APPROVALS_REPOSITORY: ${{ vars.MFS_APPROVALS_REPOSITORY }}
+          MFS_APPROVALS_EXPECTED_TIP: ${{ vars.MFS_APPROVALS_EXPECTED_TIP }}
+          MFS_APPROVALS_READ_TOKEN: ${{ secrets.MFS_APPROVALS_READ_TOKEN }}
+        run: |
+          : "${CHAIRMAN_ACTOR_ID:?Missing vars.CHAIRMAN_ACTOR_ID}"
+          : "${W4_RELAY_ACTOR_ID:?Missing vars.W4_RELAY_ACTOR_ID}"
+          : "${W4_PRODUCT_APP_ID:?Missing vars.W4_PRODUCT_APP_ID}"
+          : "${W4_PRODUCT_APP_PRIVATE_KEY:?Missing secrets.W4_PRODUCT_APP_PRIVATE_KEY}"
+          : "${W4_PRODUCT_OWNER:?Missing secrets.W4_PRODUCT_OWNER}"
+          : "${W4_PRODUCT_REPO:?Missing secrets.W4_PRODUCT_REPO}"
+          : "${W4_TRUSTED_PRODUCT_BASE:?Missing secrets.W4_TRUSTED_PRODUCT_BASE}"
+          : "${MFS_APPROVALS_REPOSITORY:?Missing vars.MFS_APPROVALS_REPOSITORY}"
+          : "${MFS_APPROVALS_EXPECTED_TIP:?Missing vars.MFS_APPROVALS_EXPECTED_TIP}"
+          : "${MFS_APPROVALS_READ_TOKEN:?Missing secrets.MFS_APPROVALS_READ_TOKEN}"
+          if [[ ! "$W4_TRUSTED_PRODUCT_BASE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::secrets.W4_TRUSTED_PRODUCT_BASE must be a full 40-character commit SHA."
+            exit 1
+          fi
+
+      - name: Obtain a short-lived product repository token
+        id: product
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ vars.W4_PRODUCT_APP_ID }}
+          private-key: ${{ secrets.W4_PRODUCT_APP_PRIVATE_KEY }}
+          owner: ${{ secrets.W4_PRODUCT_OWNER }}
+          repositories: ${{ secrets.W4_PRODUCT_REPO }}
+          permission-contents: read
+          permission-pull-requests: read
+          permission-statuses: write
+
+      - name: Load trusted base and verify product commits
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.product.outputs.token }}
+          PRODUCT: ${{ secrets.W4_PRODUCT_OWNER }}/${{ secrets.W4_PRODUCT_REPO }}
+          BASE: ${{ secrets.W4_TRUSTED_PRODUCT_BASE }}
+          CHAIRMAN: ${{ vars.CHAIRMAN_ACTOR_ID }}
+          MFS_APPROVALS_REPOSITORY: ${{ vars.MFS_APPROVALS_REPOSITORY }}
+          MFS_APPROVALS_EXPECTED_TIP: ${{ vars.MFS_APPROVALS_EXPECTED_TIP }}
+          MFS_APPROVALS_READ_TOKEN: ${{ secrets.MFS_APPROVALS_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          exec 3>&1
+          finish() {
+            rc=$?
+            trap - EXIT
+            rm -rf -- "$tmp"
+            if (( rc != 0 )); then
+              printf '%s\n' "::error::W4 verification failed. Check the private product status." >&3
+            fi
+            exit "$rc"
+          }
+          trap finish EXIT
+          # Public Actions logs must contain no product output or identifiers.
+          exec >"$tmp/private.log" 2>&1
+          [[ "$PRODUCT" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]]
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$CHAIRMAN" =~ ^[1-9][0-9]*$ ]]
+          [[ "$MFS_APPROVALS_REPOSITORY" == "https://github.com/${GITHUB_REPOSITORY}.git" ]]
+          git init -q "$tmp/product"
+          mkdir "$tmp/trusted"
+          cd "$tmp/product"
+
+          fetch_product() {
+            header=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+            printf '::add-mask::%s\n' "$header" >&3
+            GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=http.extraHeader \
+              GIT_CONFIG_VALUE_0="Authorization: Basic $header" \
+              GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false \
+              git -c fetch.fsckObjects=true fetch --no-tags "https://github.com/$PRODUCT.git" "$1:$2"
+            unset header
+          }
+
+          fetch_product refs/heads/master refs/w4/branch
+          tip=$(git rev-parse --verify 'refs/w4/branch^{commit}')
+          kind=branch
+          candidate=$tip
+          pr=
+          expected=
+          if [[ "$GITHUB_EVENT_NAME" == repository_dispatch ]]; then
+            kind=$(jq -er '.client_payload.kind | select(. == "pr" or . == "push")' "$GITHUB_EVENT_PATH")
+            expected=$(jq -er '.client_payload.candidate | select(test("^[0-9a-f]{40}$"))' "$GITHUB_EVENT_PATH")
+            if [[ "$kind" == pr ]]; then
+              pr=$(jq -er '.client_payload.number' "$GITHUB_EVENT_PATH")
+            else
+              candidate=$expected
+              [[ "$candidate" != 0000000000000000000000000000000000000000 ]]
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            pr=$(jq -r '.inputs.pull_request // empty' "$GITHUB_EVENT_PATH")
+            if [[ -n "$pr" ]]; then
+              kind=pr
+            fi
+          fi
+          if [[ "$kind" == pr ]]; then
+            [[ "$pr" =~ ^[1-9][0-9]*$ ]]
+            read -r base_branch base_sha candidate < <(
+              gh api "repos/$PRODUCT/pulls/$pr" --jq \
+                'select(.state == "open") | [.base.ref, .base.sha, .head.sha] | @tsv'
+            )
+            [[ "$base_branch" == master && "$base_sha" == "$tip" ]]
+            [[ "$candidate" =~ ^[0-9a-f]{40}$ ]]
+            # A later PR event handles a changed head. Leave statuses on master to push checks.
+            if [[ -n "$expected" && "$candidate" != "$expected" ]] ||
+              git merge-base --is-ancestor "$candidate" "$tip"; then
+              exit 0
+            fi
+          fi
+          check=w4/trusted
+          status() {
+            local description="W4 checked master history"
+            if [[ "$kind" == pr ]]; then
+              description="W4 checked PR against master $tip"
+            fi
+            gh api --method POST "repos/$PRODUCT/statuses/$candidate" \
+              -f context="$check" -f state="$1" \
+              -f description="$description" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+          }
+          status pending
+
+          chairman_merge() {
+            local commit=$1 merge_pr head
+            head=$(git rev-parse --verify "$commit^2") || return 1
+            if git rev-parse --verify "$commit^3" >/dev/null 2>&1; then
+              return 1
+            fi
+            # GitHub can mark a PR merged after a local push. Require GitHub's own signature.
+            gh api graphql -f owner="${PRODUCT%/*}" -f name="${PRODUCT#*/}" -f oid="$commit" -f query='
+              query($owner: String!, $name: String!, $oid: GitObjectID!) {
+                repository(owner: $owner, name: $name) {
+                  object(oid: $oid) { ... on Commit { signature { isValid wasSignedByGitHub } } }
+                }
+              }' | jq -e '.data.repository.object.signature | .isValid and .wasSignedByGitHub' >/dev/null ||
+              return 1
+            merge_pr=$(gh api --paginate "repos/$PRODUCT/commits/$commit/pulls" |
+              jq -ser --arg commit "$commit" '
+                [ .[][] | select(.merged_at and .merge_commit_sha == $commit) | .number ] |
+                select(length == 1) | .[0]') || return 1
+            gh api "repos/$PRODUCT/pulls/$merge_pr" |
+              jq -e --arg chairman "$CHAIRMAN" --arg head "$head" --arg commit "$commit" '
+                .merged and .base.ref == "master" and .head.sha == $head and
+                .merge_commit_sha == $commit and (.merged_by.id | tostring) == $chairman' >/dev/null
+          }
+
+          verify() {
+            local before history commit master_tip=$candidate
+            if [[ "$kind" == pr ]]; then
+              fetch_product "refs/pull/$pr/head" refs/w4/candidate || return 1
+              [[ "$(git rev-parse --verify 'refs/w4/candidate^{commit}')" == "$candidate" ]] || return 1
+              git merge-base --is-ancestor "$tip" "$candidate" || return 1
+              master_tip=$tip
+            elif [[ "$kind" == push ]]; then
+              jq -e '.client_payload | .forced == false and .deleted == false' "$GITHUB_EVENT_PATH" >/dev/null || return 1
+              before=$(jq -er '.client_payload.before | select(test("^[0-9a-f]{40}$"))' "$GITHUB_EVENT_PATH") || return 1
+              if ! git cat-file -e "$candidate^{commit}"; then
+                fetch_product "$candidate" refs/w4/push || return 1
+              fi
+              [[ "$(git rev-parse --verify "$candidate^1")" == "$before" ]] || return 1
+            fi
+            history=$(git rev-list --first-parent "${BASE}..${master_tip}") || return 1
+            git rev-list --first-parent "$master_tip" | awk -v base="$BASE" '$0 == base {found=1} END {exit !found}' ||
+              return 1
+            # An unauthorized earlier push still blocks a later tip if it is in mainline history.
+            for commit in $history; do
+              chairman_merge "$commit" || return 1
+            done
+            git archive "$BASE" scripts/guards scripts/w3_ci.py scripts/check_playbook.py \
+              control/signoff-authority.json | tar -xf - -C "$tmp/trusted" || return 1
+            env -u GH_TOKEN GIT_NO_REPLACE_OBJECTS=1 python3 -Es \
+              "$tmp/trusted/scripts/guards/w4_verify.py" "$BASE" "$candidate" &&
+              env -u GH_TOKEN GIT_NO_REPLACE_OBJECTS=1 python3 -Es \
+              "$tmp/trusted/scripts/w3_ci.py" --repository "$tmp/product" --range "$BASE" --head "$candidate" ||
+              return 1
+            if [[ "$kind" == pr ]]; then
+              gh api "repos/$PRODUCT/pulls/$pr" |
+                jq -e --arg base "$tip" --arg head "$candidate" '
+                  .state == "open" and .base.ref == "master" and
+                  .base.sha == $base and .head.sha == $head' >/dev/null
+            fi
+          }
+
+          if verify; then
+            status success
+          else
+            status failure
+            exit 1
+          fi
