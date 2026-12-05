@@ -1,1 +1,9 @@
-{"product":"myfreestuff","approvals":[]}
+{
+  "product": "myfreestuff",
+  "approvals": [
+    {
+      "candidate": "9ff2caad0615b396805c87a4c27744c967957d7f",
+      "digest": "c9b26c499b8a7e3655fe0fac93d48d661cb0242825347be8212d87b107869e65"
+    }
+  ]
+}
