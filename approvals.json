@@ -8,6 +8,10 @@
     {
       "candidate": "1cf8bf623b73c124b92d10aa31eab51643968363",
       "digest": "2bcf093b84be97293def6dbed7d28752d1881121f59b46068b7715fbe57c939f"
+    },
+    {
+      "candidate": "d06c31d10f6963f5b919b710910ef99b2d0985ab",
+      "digest": "c559c3d97817d70bfdb7fecb8750f0cbe1c28dc9eb24817da864e4a484efe914"
     }
   ]
 }
