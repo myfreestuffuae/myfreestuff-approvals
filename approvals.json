@@ -36,6 +36,10 @@
     {
       "candidate": "6541505590b67cce5a9db2782ad3176c69bf0b35",
       "digest": "f65a0befb0db4590695101aa75fe9225cd29a03a45d82eebd53927661af29dd8"
+    },
+    {
+      "candidate": "50cf158cdfd7b5bd2e0c0f9ba33ece1f8000f353",
+      "digest": "22437f9e5089e6319471b84929cf502204254dc068c6e560cb8a29cdd7697d4e"
     }
   ]
 }
