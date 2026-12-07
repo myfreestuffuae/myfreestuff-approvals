@@ -28,6 +28,10 @@
     {
       "candidate": "9ceebad92d28a5c6ddc1a20f60d623144037ec17",
       "digest": "8fe5b3a622e86ecb0a4fecd515d017a979a743f9967830ef76d890db6f6ee09d"
+    },
+    {
+      "candidate": "08cc15c21184b46cbfbf4d631df8d7c6987765a3",
+      "digest": "b276a5c5addc6d10e9c9f5a92112793965432d8007469840688d86aa2e94de24"
     }
   ]
 }
